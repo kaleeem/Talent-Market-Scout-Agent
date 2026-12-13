@@ -6,6 +6,9 @@ may be to hire.
 
 If the request is vague, it asks before searching.
 
+Live demo: https://talent-market-scout-agent-m7ela6xnnghiyqcpv5kckw.streamlit.app/
+(runs on free API tiers, so it may hit daily limits)
+
 ## What you get
 - A summary and a hiring outlook (Favourable, Competitive or Hard to fill)
 - Insights, each with a confidence level and posting count
@@ -75,7 +78,18 @@ python main.py          # command line, saves to samples/
 ```
 
 Try `Data Analyst, Bangalore` (runs straight through) or `Engineer, Texas`
-(asks first). Large searches can take a few minutes on the free tier.
+(asks first). Requests can also include seniority, work mode, currency and
+required skills (currency is not converted). Large searches can take a few
+minutes on the free tier.
+
+## Run tests
+
+```bash
+pip install -r requirements-dev.txt
+pytest
+```
+
+The test suite runs offline with mocked model and Adzuna responses (no API quota used).
 
 ## Confidence levels
 
@@ -105,7 +119,6 @@ extreme outliers are excluded. A band is shown only with at least five figures.
 - Remote and hybrid are keyword matches.
 - The outlook has no data on candidate supply.
 - A paused run is lost if the app closes.
-- No automated tests yet.
 
 ## Samples
 See [`samples/`](samples/) for example briefs, and [`WRITEUP.md`](WRITEUP.md) for a one-page technical write-up.

@@ -32,7 +32,7 @@ Testing taught me the most. A run could finish without errors and still be wrong
 
 ## What I'd do next
 
-1. Add tests for routing, salary maths and confidence levels.
+1. Add tests against recorded real API responses.
 2. Base confidence on both count and share of postings.
 3. Keep the requested city's figures separate from the wider search.
 4. Fetch from a second source with fuller descriptions.
