@@ -1,85 +1,111 @@
-# Talent Market Scout Agent
+# Talent Market Scout
 
-A CLI-based LangGraph agent that turns a natural-language hiring request into a structured **Talent Market Brief** (Markdown and JSON) using live job postings from the Adzuna API and Google Gemini (`langchain-google-genai`).
+Turns a hiring request like "Data Analyst, Bangalore" into a short market
+brief built from live job postings: demand, pay, skills and how hard the role
+may be to hire.
 
-## What It Does
+If the request is vague, it asks before searching.
 
-1. **Parses the hiring request** (`intake`): Extracts `role`, `locations`, `country`, `seniority`, `work_mode`, `currency`, and `must_have` skills into a Pydantic `Intake` schema.
-2. **Clarifies ambiguity once** (`ask_user`): If the role/location is missing or the role is a generic title (e.g., `engineer`, `developer`, `manager`, `analyst`, `consultant`), it pauses with LangGraph `interrupt` to ask 1–3 questions.
-3. **Fetches & broadens job searches** (`fetch`): Queries Adzuna (`results_per_page=50`, up to 5 pages per search, up to 5 searches). If fewer than 30 relevant postings are found, it retries up to 2 more times—broadening the query or, on the final retry, searching the whole country.
-4. **Filters irrelevant titles** (`filter_jobs`): Reviews fetched titles in chunks of 50 to keep only postings matching the target role and requested seniority.
-5. **Extracts skills in parallel & writes the brief** (`analyse_batch` → `write_brief`): Fans out batches of 50 postings via `Send`, normalizes common skill aliases (`ALIASES`), computes salary quartiles (excluding predicted salaries and extreme outliers), and generates a `MarketBrief` saved to `samples/<request>.md` and `samples/<request>.json`.
+## What you get
+- A summary and a hiring outlook (Favourable, Competitive or Hard to fill)
+- Insights, each with a confidence level and posting count
+- A suggested job title, salary band and top skills
+- Run notes: questions, answers, searches and assumptions
+- JSON and Markdown output
 
-## Graph Architecture
+## How it works
 
 ```mermaid
 flowchart TD
-    START([START]) --> intake[intake]
-    intake -->|unclear and no answers| ask_user[ask_user]
-    ask_user --> intake
-    intake -->|no role| write_brief[write_brief]
-    intake -->|clear| fetch[fetch]
-    fetch --> filter_jobs[filter_jobs]
-    filter_jobs -->|relevant < 30 and attempts < 3| fetch
-    filter_jobs -->|relevant == 0 after retries| write_brief
-    filter_jobs -->|Send batches of 50| analyse_batch[analyse_batch]
-    analyse_batch --> write_brief
-    write_brief --> END([END])
+    A[intake] -->|unclear| B[ask_user]
+    B --> A
+    A -->|clear| C[fetch]
+    A -->|no role given| G[write_brief]
+    C --> D[filter_jobs]
+    D -->|under 30, retries left| C
+    D -->|batches of 50| E[analyse_batch]
+    D -->|nothing relevant| G
+    E --> G
 ```
+
+- The model reads the request, picks search terms, filters titles, extracts
+  skills and writes the summary.
+- Python handles counting, salary figures, confidence levels and retry limits.
+- Searches return up to 250 postings each, with duplicates removed.
+- Under 30 relevant postings, the search is broadened up to two times.
 
 ## Setup
 
-### Windows (PowerShell)
-```powershell
+You need Python, a free [Adzuna API key](https://developer.adzuna.com/) and a
+free [Gemini API key](https://aistudio.google.com/apikey). Tested on Python 3.14.
+
+```bash
+git clone https://github.com/kaleeem/Talent-Market-Scout-Agent.git
+cd Talent-Market-Scout-Agent
 python -m venv venv
-.\venv\Scripts\Activate.ps1
-pip install langgraph langchain-core langchain-google-genai pydantic requests python-dotenv
 ```
 
-### macOS / Linux
-```bash
-python3 -m venv venv
-source venv/bin/activate
-pip install langgraph langchain-core langchain-google-genai pydantic requests python-dotenv
-```
-
-## Environment Variables
-
-Copy `.env.example` to `.env` and fill in your keys:
-
-| Variable | Description |
-| --- | --- |
-| `ADZUNA_APP_ID` | Adzuna API application ID |
-| `ADZUNA_APP_KEY` | Adzuna API application key |
-| `GOOGLE_API_KEY` | Google Gemini API key |
-| `GEMINI_MODEL` | Gemini model name (defaults to `gemini-3.5-flash-lite` in `src/llm.py`) |
-
-## How to Run
-
-Activate the virtual environment and run:
+Activate it:
 
 ```bash
-python main.py
+venv\Scripts\activate        # Windows
+source venv/bin/activate     # macOS/Linux
 ```
 
-Enter a hiring request when prompted (for example, `Data Analyst, Bangalore` or `Senior Full Stack Developer, London, hybrid, Python`). If clarifying questions are shown, type your answer to resume the run. Outputs are printed to the terminal and saved to `samples/`.
+Then:
 
-## Confidence Thresholds
+```bash
+pip install -r requirements.txt
+```
 
-In `src/analysis.py`, `confidence(n)` assigns:
-- **High**: `n >= 30` postings (large enough sample for directional stability across employers, skills, and pay)
-- **Medium**: `10 <= n < 30` postings (moderate sample; useful signal but more sensitive to individual listings)
-- **Low**: `n < 10` postings (small sample; treat as directional only)
+Copy `.env.example` to `.env` and fill in:
 
-For work-mode insights (`remote`, `hybrid`, `on-site`), `confidence(m)` is additionally downgraded to **Low** if fewer than 20% of relevant postings (`m < 0.2 * n`) mention the work mode. Salary bands require at least 5 non-predicted postings after outlier filtering (`[median / 5, median * 5]`).
+```
+ADZUNA_APP_ID=
+ADZUNA_APP_KEY=
+GOOGLE_API_KEY=
+GEMINI_MODEL=gemini-3.5-flash-lite
+```
 
-## Known Limitations
+## Run it
 
-- **Short Adzuna descriptions**: Adzuna search snippets are truncated, so extracted skills are undercounted.
-- **Free-tier rate limits**: `src/llm.py` throttles requests via `InMemoryRateLimiter(requests_per_second=0.2, max_bucket_size=1)`; only `analyse_batch` and the summary generation in `write_brief` have fallback handling on model errors.
-- **No currency conversion**: Requested currencies differing from the country's local currency (`INR`, `USD`, `GBP`) are noted without conversion, and hourly pay is not converted to annual.
-- **Widened searches**: Retry attempts (`attempts > 1`) can broaden queries to related titles or the whole country, so results may include other locations.
-- **Keyword-only work mode**: `remote`, `hybrid`, and `on-site` detection relies on simple substring matching in titles and descriptions.
-- **No candidate supply data**: Hiring outlook is inferred from posting volume, employers, and salary disclosure only; applicant supply is unknown.
-- **In-memory checkpointing**: `MemorySaver` stores state only in memory, so interrupted runs are lost when the process exits.
-- **No automated tests**: Verification has been performed via manual CLI runs rather than an automated test suite.
+```bash
+streamlit run app.py    # web UI
+python main.py          # command line, saves to samples/
+```
+
+Try `Data Analyst, Bangalore` (runs straight through) or `Engineer, Texas`
+(asks first). Large searches can take a few minutes on the free tier.
+
+## Confidence levels
+
+| Level | Postings behind the finding |
+|---|---|
+| High | 30 or more |
+| Medium | 10 to 29 |
+| Low | Under 10 |
+
+30 is a common rule of thumb for a usable sample, and under 10 is too thin to
+rely on. Work mode (remote, hybrid, on-site) is also marked Low when under 20%
+of postings mention it.
+
+## Salary method
+The midpoint of each posting's salary range is used. Predicted salaries and
+extreme outliers are excluded. A band is shown only with at least five figures.
+
+## Known limitations
+- Adzuna returns short descriptions, so skills are undercounted.
+- Confidence uses raw counts, not the share of postings.
+- Gemini's free tier has per-minute and daily limits.
+- Only skill analysis and the summary have fallbacks for model errors.
+- If the summary fails, the outlook defaults to Competitive, marked
+  "Not assessed".
+- Widened searches can include other locations or related titles.
+- No currency conversion or hourly-to-annual conversion.
+- Remote and hybrid are keyword matches.
+- The outlook has no data on candidate supply.
+- A paused run is lost if the app closes.
+- No automated tests yet.
+
+## Samples
+See [`samples/`](samples/) for example briefs, and [`WRITEUP.md`](WRITEUP.md) for a one-page technical write-up.

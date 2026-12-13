@@ -12,7 +12,8 @@ def intake(state):
         "Read this hiring request. It is unclear if the role or location is ambiguous. "
         "Never invent a role. 'Hiring someone' or 'anything' is not a role. "
         "A generic title such as Engineer or Developer without a field is unclear. "
-        "The country code must match the location.\n"
+        "The country code must match the location. "
+        "If a city is given, locations must contain only the city or cities, not the state or country.\n"
         f"Request: {state['request']}\nAnswers: {state.get('answers', 'none')}")
     data = r.model_dump(exclude={"questions"})
     data["country"] = r.country.lower() or "in"
@@ -50,6 +51,10 @@ def fetch(state):
     if not searches:
         calls += [{"what": title, "where": loc} for loc in state["locations"]
                   if not any(loc.lower() in c.get("where", "").lower() for c in calls)]
+        allowed = {loc.lower().strip() for loc in state["locations"]}
+        calls = [c for c in calls if c.get("where", "").lower().strip() in allowed]
+        if not calls:
+            calls = [{"what": title, "where": loc} for loc in state["locations"]]
     if state.get("attempts", 0) == 2:
         calls = [{"what": state["role"], "where": ""}]
     for call in calls[:5]:

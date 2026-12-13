@@ -31,10 +31,14 @@ def write_brief(state):
     jobs = state.get("relevant", [])
     n = len(jobs)
     cur = CURRENCY.get(state["country"], "local currency")
+    search_text = "; ".join(
+        f"{s.get('what', '')} in {s.get('where') or 'whole country'}"
+        for s in state.get("searches", [])
+    ) or "none"
     notes = [f"Questions: {state.get('questions') if state.get('answers') else 'none'}",
              f"Answers: {state.get('answers', 'none')}",
              f"Postings analysed: {n} of {len(state.get('jobs', []))} fetched",
-             f"Searches: {state.get('searches')}",
+             f"Searched: {search_text}",
              "Salaries are annual; predicted salaries are excluded",
              "Skills come from short Adzuna descriptions, so they are undercounted",
              "Up to 250 postings are fetched per search, so counts are a sample, not the whole market"]
@@ -91,6 +95,25 @@ def write_brief(state):
         notes.append(f"{wanted} was requested, but figures are in {cur}; no conversion is done")
     notes.append(f"Seniority: {state.get('seniority') or 'not given'}, "
                  f"work mode: {mode or 'not given'}")
+
+    if state.get("attempts", 0) > 1 and state.get("locations"):
+        city_aliases = {
+            "mysuru": ("mysuru", "mysore"),
+            "mysore": ("mysuru", "mysore"),
+            "bengaluru": ("bengaluru", "bangalore"),
+            "bangalore": ("bengaluru", "bangalore"),
+        }
+        locs = [loc.strip() for loc in state["locations"] if loc.strip()]
+        terms = [t for loc in locs for t in city_aliases.get(loc.lower(), (loc.lower(),))]
+        x = sum(any(t in j["location"].lower() for t in terms) for j in jobs)
+        city_label = ", ".join(locs)
+        insights.append(
+            Insight(
+                finding=f"{x} of {n} postings are in {city_label}; salary and skill figures cover the wider search",
+                confidence=confidence(x),
+                postings=x,
+            )
+        )
 
     if n:
         place = state["locations"]

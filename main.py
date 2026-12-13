@@ -3,6 +3,7 @@ import os
 import re
 from langgraph.types import Command
 from src.graph import graph
+from src.render import render_markdown
 
 config = {"configurable": {"thread_id": "run-1"}, "max_concurrency": 2}
 request = input("Hiring request: ")
@@ -15,14 +16,7 @@ while "__interrupt__" in result:
     result = graph.invoke(Command(resume=answer), config)
 
 b = result["brief"]
-md = "\n".join(
-    ["# Talent Market Brief", "", b["summary"], "", "## Insights"]
-    + [f"- {i['finding']} ({i['confidence']}, {i['postings']} postings)" for i in b["insights"]]
-    + ["", "## Recommendations", f"- Title: {b['suggested_title']}",
-       f"- Salary band: {b['salary_band']}", f"- Top skills: {', '.join(b['top_skills'])}",
-       "", "## Hiring outlook", f"**{b['hiring_outlook']}**: {b['outlook_reason']}",
-       "", "## Run notes"]
-    + [f"- {n}" for n in b["run_notes"]])
+md = render_markdown(b)
 
 name = re.sub(r"[^a-z0-9]+", "-", request.lower()).strip("-")[:40]
 os.makedirs("samples", exist_ok=True)
