@@ -17,6 +17,7 @@ def _make_job(
     predicted=False,
     created="2026-12-10T00:00:00Z",
     description="SQL and Python",
+    url="https://example.com/job/1",
 ):
     return {
         "title": title,
@@ -27,6 +28,7 @@ def _make_job(
         "salary_max": salary_max,
         "predicted": predicted,
         "created": created,
+        "url": url,
     }
 
 
@@ -127,6 +129,20 @@ def test_salary_excludes_predicted_and_outliers(monkeypatch):
         }
     )["brief"]
     assert brief["salary_band"] == "INR 1,100,000 to 1,700,000 (median 1,400,000)"
+    assert brief["fetched_count"] == 8
+    assert brief["relevant_count"] == 8
+    assert brief["employer_count"] == 8
+    assert brief["salary_min"] == 1_000_000
+    assert brief["salary_q1"] == 1_100_000
+    assert brief["salary_median"] == 1_400_000
+    assert brief["salary_q3"] == 1_700_000
+    assert brief["salary_max"] == 1_800_000
+    assert brief["pay_disclosed_count"] == 5
+    assert brief["pay_disclosed_pct"] == 62.5
+    assert "Date range: last 60 days" in brief["run_notes"]
+    pred_row = [r for r in brief["job_evidence"] if r["company"] == "Pred"][0]
+    assert pred_row["pay"] == ""
+    assert pred_row["url"] == "https://example.com/job/1"
     assert any("5 of 8 disclose usable pay" in i["finding"] for i in brief["insights"])
 
     # Fewer than 5 usable postings -> Not enough disclosed salaries
@@ -142,6 +158,8 @@ def test_salary_excludes_predicted_and_outliers(monkeypatch):
         }
     )["brief"]
     assert brief_few["salary_band"] == "Not enough disclosed salaries"
+    assert brief_few["salary_min"] is None
+    assert brief_few["salary_median"] is None
 
 
 # 5. Duplicate postings removed
@@ -296,4 +314,238 @@ def test_full_graph_engineer_texas_pause_and_resume(monkeypatch):
     brief = resumed["brief"]
     assert brief["suggested_title"] == "Software Engineer"
     assert set(brief["top_skills"]) == {"python", "sql"}
+    assert len(brief["top_skills_data"]) == 2
+    assert all(item["pct"] == 100.0 for item in brief["top_skills_data"])
+    assert len(brief["top_employers"]) == 5
+    assert len(brief["job_evidence"]) == 35
     assert any("Searched: Software Engineer in Austin; Software Engineer in Dallas" in n for n in brief["run_notes"])
+
+
+def test_max_days_old_dropped_only_on_last_retry(monkeypatch):
+    seen_args = []
+    fake_msg = SimpleNamespace(
+        tool_calls=[{"args": {"what": "Rust Developer", "where": "Mysuru"}}]
+    )
+    monkeypatch.setattr(
+        nodes,
+        "llm",
+        SimpleNamespace(bind_tools=lambda *a, **kw: SimpleNamespace(invoke=lambda p: fake_msg)),
+    )
+
+    def _capture_search(args):
+        seen_args.append(dict(args))
+        return []
+
+    monkeypatch.setattr(nodes, "search_jobs", SimpleNamespace(invoke=_capture_search))
+
+    nodes.fetch({"role": "Rust Developer", "locations": ["Mysuru"], "country": "in", "attempts": 0, "jobs": []})
+    assert "max_days_old" not in seen_args[-1]  # uses tool default (60)
+
+    nodes.fetch({"role": "Rust Developer", "locations": ["Mysuru"], "country": "in", "attempts": 2, "searches": [{"what": "Rust Developer", "where": "Mysuru"}], "jobs": []})
+    assert seen_args[-1]["where"] == ""
+    assert seen_args[-1]["max_days_old"] is None
+
+    brief = analysis.write_brief(
+        {
+            "country": "in",
+            "role": "Rust Developer",
+            "locations": ["Mysuru"],
+            "attempts": 3,
+            "relevant": [],
+            "jobs": [],
+            "searches": [],
+            "batch_skills": [],
+        }
+    )["brief"]
+    assert "Date range: all available dates (last retry dropped 60-day limit)" in brief["run_notes"]
+
+
+def test_dashboard_renders_without_errors_on_empty_and_populated(monkeypatch):
+    from pathlib import Path
+    import streamlit as st
+    from streamlit.testing.v1 import AppTest
+
+    class _FakeGraph:
+        def __init__(self, brief):
+            self.brief = brief
+
+        def stream(self, inp, cfg, stream_mode="updates"):
+            yield {"write_brief": {"brief": self.brief}}
+
+        def get_state(self, cfg):
+            return SimpleNamespace(
+                tasks=[],
+                values={
+                    "role": "Data Analyst",
+                    "jobs": [_make_job()] * self.brief["fetched_count"],
+                    "relevant": [_make_job()] * self.brief["relevant_count"],
+                    "errors": [],
+                    "brief": self.brief,
+                },
+            )
+
+    monkeypatch.setattr(
+        analysis,
+        "structured",
+        _fake_structured_router(
+            {
+                Narrative: Narrative(
+                    summary="Summary text.",
+                    suggested_title="Data Analyst",
+                    hiring_outlook="Favourable",
+                    outlook_reason="Healthy demand.",
+                )
+            }
+        ),
+    )
+    jobs = [_make_job(company=f"Co{i}", salary_min=1_000_000 + i * 100_000, salary_max=1_200_000 + i * 100_000) for i in range(6)]
+    brief = analysis.write_brief(
+        {
+            "country": "in",
+            "role": "Data Analyst",
+            "locations": ["Bangalore"],
+            "relevant": jobs,
+            "jobs": jobs,
+            "searches": [{"what": "Data Analyst", "where": "Bangalore"}],
+            "batch_skills": [["sql", "python"]] * 6,
+        }
+    )["brief"]
+
+    app_path = Path(__file__).resolve().parent.parent / "app.py"
+    st.cache_resource.clear()
+    monkeypatch.setattr(graph_mod, "graph", _FakeGraph(brief))
+    at = AppTest.from_file(app_path).run(timeout=20)
+    at.text_input[0].set_value("Data Analyst, Bangalore").run(timeout=20)
+    at.button[3].click().run(timeout=20)
+    assert not at.exception
+    assert not at.error
+    assert len(at.metric) == 1
+    assert len(at.dataframe) == 2
+    assert len(at.expander) == 3
+    assert any("Enter an annual salary to compare it" in m.value for m in at.markdown)
+
+    # Empty brief shows "Not enough data"
+    empty_brief = analysis.write_brief(
+        {
+            "country": "in",
+            "role": "Data Analyst",
+            "locations": ["Bangalore"],
+            "relevant": [],
+            "jobs": [_make_job()],
+            "searches": [{"what": "Data Analyst", "where": "Bangalore"}],
+            "batch_skills": [],
+        }
+    )["brief"]
+    st.cache_resource.clear()
+    monkeypatch.setattr(graph_mod, "graph", _FakeGraph(empty_brief))
+    at_empty = AppTest.from_file(app_path).run(timeout=20)
+    at_empty.text_input[0].set_value("Data Analyst, Bangalore").run(timeout=20)
+    at_empty.button[3].click().run(timeout=20)
+    assert not at_empty.exception
+    assert any(m.value == "Not enough data" for m in at_empty.markdown)
+
+
+def test_evaluate_offer_positions_closest_and_insufficient_data():
+    from src.offer import evaluate_offer
+
+    evidence = [
+        {"title": f"Role {i}", "company": f"Co {i}", "location": "Austin", "pay": f"USD {val:,.0f}", "url": f"https://example.com/{i}"}
+        for i, val in enumerate([100_000, 120_000, 140_000, 160_000, 180_000, 200_000])
+    ]
+    # Predicted or empty pay entries must be ignored
+    evidence.append({"title": "Pred", "company": "P", "location": "Austin", "pay": "USD 500,000 (predicted)", "url": "https://example.com/p"})
+    evidence.append({"title": "Blank", "company": "B", "location": "Austin", "pay": "", "url": "https://example.com/b"})
+
+    assert evaluate_offer(150_000, evidence[:4]) is None
+
+    low = evaluate_offer(90_000, evidence)
+    assert low["below_pct"] == 0.0
+    assert low["position"] == "Below the middle 50% of advertised salaries."
+    assert len(low["closest"]) == 5
+
+    mid = evaluate_offer(150_000, evidence)
+    assert mid["below_pct"] == 50.0
+    assert mid["diff_from_median"] == 0.0
+    assert mid["position"] == "Within the middle 50% of advertised salaries."
+    assert mid["closest"][0]["url"].startswith("https://example.com/")
+
+    high = evaluate_offer(220_000, evidence)
+    assert high["below_pct"] == 100.0
+    assert high["position"] == "Above the middle 50% of advertised salaries."
+
+
+def test_offer_panel_updates_without_rerunning_graph(monkeypatch):
+    from pathlib import Path
+    import streamlit as st
+    from streamlit.testing.v1 import AppTest
+
+    class _CountingGraph:
+        def __init__(self, brief):
+            self.brief = brief
+            self.stream_calls = 0
+
+        def stream(self, inp, cfg, stream_mode="updates"):
+            self.stream_calls += 1
+            yield {"write_brief": {"brief": self.brief}}
+
+        def get_state(self, cfg):
+            return SimpleNamespace(
+                tasks=[],
+                values={
+                    "role": "Data Analyst",
+                    "jobs": [_make_job()] * self.brief["fetched_count"],
+                    "relevant": [_make_job()] * self.brief["relevant_count"],
+                    "errors": [],
+                    "brief": self.brief,
+                },
+            )
+
+    monkeypatch.setattr(
+        analysis,
+        "structured",
+        _fake_structured_router(
+            {
+                Narrative: Narrative(
+                    summary="Summary text.",
+                    suggested_title="Data Analyst",
+                    hiring_outlook="Favourable",
+                    outlook_reason="Healthy demand.",
+                )
+            }
+        ),
+    )
+    jobs = [_make_job(company=f"Co{i}", salary_min=1_000_000 + i * 100_000, salary_max=1_200_000 + i * 100_000) for i in range(6)]
+    brief = analysis.write_brief(
+        {
+            "country": "in",
+            "role": "Data Analyst",
+            "locations": ["Bangalore"],
+            "relevant": jobs,
+            "jobs": jobs,
+            "searches": [{"what": "Data Analyst", "where": "Bangalore"}],
+            "batch_skills": [["sql", "python"]] * 6,
+        }
+    )["brief"]
+
+    fg = _CountingGraph(brief)
+    app_path = Path(__file__).resolve().parent.parent / "app.py"
+    st.cache_resource.clear()
+    monkeypatch.setattr(graph_mod, "graph", fg)
+    at = AppTest.from_file(app_path).run(timeout=20)
+    at.text_input[0].set_value("Data Analyst, Bangalore").run(timeout=20)
+    at.button[3].click().run(timeout=20)
+    assert fg.stream_calls == 1
+    assert any("Enter an annual salary to compare it" in m.value for m in at.markdown)
+
+    at.number_input[0].set_value(1_350_000)
+    check_btn = [b for b in at.button if b.label == "Check offer"][0]
+    check_btn.click().run(timeout=20)
+    assert fg.stream_calls == 1
+    assert any("**Your offer:** INR 1,350,000" in m.value for m in at.markdown)
+    assert any(m.value == "At the median" for m in at.metric)
+    assert any("compares advertised pay" in c.value for c in at.caption)
+
+    # New search clears submitted offer
+    new_btn = [b for b in at.button if b.label == "New search"][0]
+    new_btn.click().run(timeout=20)
+    assert at.session_state["submitted_offer"] is None

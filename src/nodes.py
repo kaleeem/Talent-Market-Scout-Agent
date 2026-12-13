@@ -64,7 +64,10 @@ def fetch(state):
         searches.append({"what": args["what"], "where": args.get("where", ""), "country": args["country"]})
         for page in range(1, 6):
             try:
-                found = search_jobs.invoke({**args, "where": args.get("where", ""), "page": page})
+                search_args = {**args, "where": args.get("where", ""), "page": page}
+                if state.get("attempts", 0) == 2:
+                    search_args["max_days_old"] = None
+                found = search_jobs.invoke(search_args)
             except requests.RequestException as e:
                 errors.append(f"Jobs API failed: {type(e).__name__}")  # never log the URL, it has keys
                 break

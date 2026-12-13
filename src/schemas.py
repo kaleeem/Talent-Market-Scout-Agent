@@ -38,3 +38,16 @@ class MarketBrief(Narrative):
     salary_band: str
     top_skills: list[str]
     run_notes: list[str]
+    fetched_count: int = 0
+    relevant_count: int = 0
+    employer_count: int = 0
+    salary_min: float | None = None
+    salary_q1: float | None = None
+    salary_median: float | None = None
+    salary_q3: float | None = None
+    salary_max: float | None = None
+    pay_disclosed_count: int = 0
+    pay_disclosed_pct: float = 0.0
+    top_skills_data: list[dict] = Field(default_factory=list)
+    top_employers: list[dict] = Field(default_factory=list)
+    job_evidence: list[dict] = Field(default_factory=list)

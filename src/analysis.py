@@ -27,18 +27,35 @@ def analyse_batch(payload):
 def confidence(n):
     return "High" if n >= 30 else "Medium" if n >= 10 else "Low"
 
+
+def _format_job_pay(j: dict, cur: str) -> str:
+    vals = [v for v in (j.get("salary_min"), j.get("salary_max")) if v]
+    if not vals or j.get("predicted"):
+        return ""
+    if len(vals) == 2 and vals[0] != vals[1]:
+        return f"{cur} {vals[0]:,.0f} - {vals[1]:,.0f}"
+    return f"{cur} {vals[0]:,.0f}"
+
+
 def write_brief(state):
     jobs = state.get("relevant", [])
     n = len(jobs)
+    fetched_count = len(state.get("jobs", []))
     cur = CURRENCY.get(state["country"], "local currency")
     search_text = "; ".join(
         f"{s.get('what', '')} in {s.get('where') or 'whole country'}"
         for s in state.get("searches", [])
     ) or "none"
+    date_note = (
+        "Date range: all available dates (last retry dropped 60-day limit)"
+        if state.get("attempts", 0) >= 3
+        else "Date range: last 60 days"
+    )
     notes = [f"Questions: {state.get('questions') if state.get('answers') else 'none'}",
              f"Answers: {state.get('answers', 'none')}",
-             f"Postings analysed: {n} of {len(state.get('jobs', []))} fetched",
+             f"Postings analysed: {n} of {fetched_count} fetched",
              f"Searched: {search_text}",
+             date_note,
              "Salaries are annual; predicted salaries are excluded",
              "Skills come from short Adzuna descriptions, so they are undercounted",
              "Up to 250 postings are fetched per search, so counts are a sample, not the whole market"]
@@ -51,6 +68,7 @@ def write_brief(state):
 
     recent_from = str(date.today() - timedelta(days=30))
     recent = sum(j["created"][:10] >= recent_from for j in jobs)
+    employer_count = len({j["company"] for j in jobs if j.get("company")})
     employers = Counter(j["company"] for j in jobs if j["company"]).most_common(5)
     skills = Counter(s for job in state.get("batch_skills", []) for s in job).most_common(10)
 
@@ -62,11 +80,31 @@ def write_brief(state):
     if pay:
         mid = median(pay)
         pay = [p for p in pay if mid / 5 <= p <= mid * 5]   # drop odd units
+    s_min = s_q1 = s_med = s_q3 = s_max = None
     if len(pay) >= 5:
         q1, q2, q3 = quantiles(pay, n=4)
+        s_min, s_q1, s_med, s_q3, s_max = min(pay), q1, q2, q3, max(pay)
         band = f"{cur} {q1:,.0f} to {q3:,.0f} (median {q2:,.0f})"
     else:
         band = "Not enough disclosed salaries"
+    pay_disclosed_count = len(pay)
+    pay_disclosed_pct = round(pay_disclosed_count * 100 / n, 1) if n else 0.0
+    top_skills_data = [
+        {"name": s, "count": c, "pct": round(c * 100 / n, 1) if n else 0.0}
+        for s, c in skills[:8]
+    ]
+    top_employers = [{"name": e, "count": c} for e, c in employers]
+    job_evidence = [
+        {
+            "title": j.get("title", ""),
+            "company": j.get("company", ""),
+            "location": j.get("location", ""),
+            "pay": _format_job_pay(j, cur),
+            "date": j.get("created", "")[:10],
+            "url": j.get("url", ""),
+        }
+        for j in jobs
+    ]
 
     insights = [
         Insight(finding=f"{n} relevant postings, {recent} from the last 30 days",
@@ -149,6 +187,15 @@ def write_brief(state):
     if not state.get("role"):
         story.summary = "No job role was given, so no search was run."
     brief = MarketBrief(**story.model_dump(), insights=insights, salary_band=band,
-                        top_skills=[s for s, _ in skills[:5]], run_notes=notes)
+                        top_skills=[s for s, _ in skills[:5]], run_notes=notes,
+                        fetched_count=fetched_count, relevant_count=n,
+                        employer_count=employer_count,
+                        salary_min=s_min, salary_q1=s_q1, salary_median=s_med,
+                        salary_q3=s_q3, salary_max=s_max,
+                        pay_disclosed_count=pay_disclosed_count,
+                        pay_disclosed_pct=pay_disclosed_pct,
+                        top_skills_data=top_skills_data,
+                        top_employers=top_employers,
+                        job_evidence=job_evidence)
     return {"brief": brief.model_dump()}
 

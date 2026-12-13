@@ -1,3 +1,5 @@
+import csv
+import io
 import json
 import os
 import re
@@ -5,7 +7,6 @@ import traceback
 import uuid
 
 from dotenv import load_dotenv
-import altair as alt
 import pandas as pd
 import streamlit as st
 
@@ -27,6 +28,32 @@ STEP_LABELS = {
     "analyse_batch": "Analysing skills",
     "write_brief": "Writing the brief",
 }
+SKILL_DISPLAY = {
+    "sql": "SQL",
+    "ai": "AI",
+    "ml": "ML",
+    "aws": "AWS",
+    "gcp": "GCP",
+    "api": "API",
+    "apis": "APIs",
+    "ci/cd": "CI/CD",
+    "c++": "C++",
+    "c#": "C#",
+    "c/c++": "C/C++",
+    "power bi": "Power BI",
+    "node.js": "Node.js",
+    "postgresql": "PostgreSQL",
+    "typescript": "TypeScript",
+    "javascript": "JavaScript",
+    "github actions": "GitHub Actions",
+}
+
+
+def format_skill(skill: str) -> str:
+    key = skill.strip().lower()
+    if key in SKILL_DISPLAY:
+        return SKILL_DISPLAY[key]
+    return " ".join(w.capitalize() for w in skill.strip().split())
 
 
 def missing_env_keys() -> list[str]:
@@ -81,6 +108,7 @@ def init_state():
         "can_retry": False,
         "running": False,
         "pending_action": None,
+        "submitted_offer": None,
     }
     for key, val in defaults.items():
         if key not in st.session_state:
@@ -96,6 +124,8 @@ def reset_search():
     st.session_state["can_retry"] = False
     st.session_state["running"] = False
     st.session_state["pending_action"] = None
+    st.session_state["submitted_offer"] = None
+    st.session_state["offer_amount"] = None
 
 
 def set_example(text: str):
@@ -178,23 +208,9 @@ def run_agent(action: str, payload):
             status.update(label="Stopped due to an error", state="error")
 
 
-def median_salary_label(salary_band: str) -> str:
-    match = re.search(r"^([A-Z]{3}|[^\d]+?)\s+.*?\(median ([^)]+)\)", salary_band)
-    if match:
-        return f"{match.group(1).strip()} {match.group(2)}"
-    return "Not disclosed"
-
-
-def outlook_label(outlook: str, reason: str) -> str:
-    if "not assessed" in reason.lower():
-        return f":gray[{outlook}]"
-    colors = {
-        "Favourable": "green",
-        "Competitive": "orange",
-        "Hard to fill": "red",
-    }
-    color = colors.get(outlook, "gray")
-    return f":{color}[{outlook}]"
+def _currency_prefix(salary_band: str) -> str:
+    match = re.match(r"^([A-Z]{3})\b", salary_band or "")
+    return match.group(1) if match else ""
 
 
 def style_confidence(val: str) -> str:
@@ -207,12 +223,21 @@ def style_confidence(val: str) -> str:
     return ""
 
 
+def _evidence_csv(rows: list[dict]) -> str:
+    buf = io.StringIO()
+    writer = csv.DictWriter(buf, fieldnames=["title", "company", "location", "pay", "date", "url"])
+    writer.writeheader()
+    writer.writerows(rows)
+    return buf.getvalue()
+
+
 def render_brief(brief: dict, meta: dict):
+    from src.offer import evaluate_offer
     from src.render import render_markdown
 
     role = meta.get("role", "")
-    fetched = meta.get("fetched", 0)
-    relevant = meta.get("relevant", 0)
+    fetched = brief.get("fetched_count", meta.get("fetched", 0))
+    relevant = brief.get("relevant_count", meta.get("relevant", 0))
     api_errors = meta.get("errors", [])
 
     if not role:
@@ -226,67 +251,25 @@ def render_brief(brief: dict, meta: dict):
                 "Please try again in a moment."
             )
             return
-        st.warning(
-            "Some job search requests failed, so these results are incomplete."
-        )
+        st.warning("Some job search requests failed, so these results are incomplete.")
 
     if relevant == 0:
-        st.info(
-            "No matching postings were found for this request. Try a broader job title or wider location."
-        )
+        st.info("No matching postings were found for this request. Try a broader job title or wider location.")
 
     if any(note.startswith("Broadened results") for note in brief.get("run_notes", [])):
         st.warning("Too few results for your location, so the search was widened.")
 
-    card1, card2, card3 = st.columns(3)
-    with card1.container(border=True):
-        st.caption("Postings analysed")
-        st.markdown(f"### {relevant}")
-    with card2.container(border=True):
-        st.caption("Median salary")
-        st.markdown(f"### {median_salary_label(brief['salary_band'])}")
-    with card3.container(border=True):
-        st.caption("Hiring outlook")
-        st.markdown(f"### {outlook_label(brief['hiring_outlook'], brief['outlook_reason'])}")
+    st.subheader("Summary")
+    st.write(brief["summary"])
 
+    st.subheader("Hiring outlook")
+    st.markdown(f"**{brief['hiring_outlook']}** — {brief['outlook_reason']}")
+
+    st.metric("Postings analysed", relevant)
     st.write(f"**Salary band:** {brief['salary_band']}")
     st.write(f"**Suggested title:** {brief['suggested_title']}")
-    st.write(f"**Outlook note:** {brief['outlook_reason']}")
-
-    st.subheader("Summary")
-    with st.container(border=True):
-        st.write(brief["summary"])
-
-    st.subheader("Top skills")
-    if brief.get("top_skills"):
-        st.markdown(" ".join(f":gray-badge[{s}]" for s in brief["top_skills"]))
-        skill_counts = []
-        for skill in brief["top_skills"]:
-            count = next(
-                (
-                    item["postings"]
-                    for item in brief.get("insights", [])
-                    if item["finding"].startswith(f"{skill} appears in ")
-                ),
-                None,
-            )
-            if count is not None:
-                skill_counts.append({"Skill": skill, "Postings": count})
-        if skill_counts:
-            skill_df = pd.DataFrame(skill_counts).sort_values("Postings", ascending=False)
-            chart = (
-                alt.Chart(skill_df)
-                .mark_bar()
-                .encode(
-                    x=alt.X("Postings:Q", title="Postings"),
-                    y=alt.Y("Skill:N", sort="-x", title=None),
-                    tooltip=["Skill", "Postings"],
-                )
-                .properties(height=max(140, 32 * len(skill_df)))
-            )
-            st.altair_chart(chart, width="stretch")
-    else:
-        st.write("None extracted")
+    formatted_skills = [format_skill(s) for s in brief.get("top_skills", [])]
+    st.write("**Top skills:** " + (", ".join(formatted_skills) if formatted_skills else "None extracted"))
 
     st.subheader("Insights")
     rows = [
@@ -297,32 +280,106 @@ def render_brief(brief: dict, meta: dict):
         }
         for item in brief["insights"]
     ]
-    insights_df = pd.DataFrame(rows)
     st.dataframe(
-        insights_df.style.map(style_confidence, subset=["Confidence"]),
+        pd.DataFrame(rows).style.map(style_confidence, subset=["Confidence"]),
         width="stretch",
         hide_index=True,
     )
+
+    slug = re.sub(r"[^a-z0-9]+", "-", st.session_state["request_input"].lower()).strip("-")[:40] or "brief"
+    evidence = brief.get("job_evidence", [])
+
+    with st.expander("Check your offer", expanded=False):
+        cur = _currency_prefix(brief.get("salary_band", "")) or "local currency"
+        with st.form("offer_form", enter_to_submit=True):
+            offer_val = st.number_input(
+                f"Annual salary offer ({cur})",
+                min_value=0,
+                value=None,
+                placeholder="e.g. 150000",
+                step=10_000,
+                key="offer_amount",
+                disabled=st.session_state["running"],
+            )
+            st.caption("Press Enter or click Check offer")
+            submitted = st.form_submit_button("Check offer", disabled=st.session_state["running"])
+            if submitted and offer_val is not None:
+                st.session_state["submitted_offer"] = float(offer_val)
+
+        active_offer = st.session_state.get("submitted_offer")
+        if active_offer is None:
+            st.write("Enter an annual salary to compare it")
+        else:
+            st.write(f"**Your offer:** {cur} {active_offer:,.0f}")
+            result = evaluate_offer(active_offer, evidence)
+            if result is None:
+                st.write("Not enough data (fewer than 5 disclosed non-predicted salaries).")
+            else:
+                diff = result["diff_from_median"]
+                if round(diff) == 0:
+                    diff_text = "At the median"
+                elif diff > 0:
+                    diff_text = f"{cur} {diff:,.0f} above"
+                else:
+                    diff_text = f"{cur} {abs(diff):,.0f} below"
+                m1, m2 = st.columns(2)
+                m1.metric("Postings paying less", f"{result['below_pct']:.0f}%")
+                m2.metric("Difference from median", diff_text)
+                st.write(result["position"])
+                st.caption("This compares advertised pay, not likelihood of hiring.")
+                st.dataframe(
+                    pd.DataFrame(result["closest"]),
+                    width="stretch",
+                    hide_index=True,
+                    column_config={
+                        "title": st.column_config.TextColumn("Title", width="medium"),
+                        "company": st.column_config.TextColumn("Company", width="small"),
+                        "location": st.column_config.TextColumn("Location", width="small"),
+                        "pay": st.column_config.TextColumn("Pay", width="small"),
+                        "url": st.column_config.LinkColumn("Link", display_text="Open", width="small"),
+                    },
+                )
+
+    with st.expander("Job evidence", expanded=False):
+        if evidence:
+            st.dataframe(
+                pd.DataFrame(evidence),
+                width="stretch",
+                hide_index=True,
+                column_config={
+                    "title": st.column_config.TextColumn("Title", width="medium"),
+                    "company": st.column_config.TextColumn("Company", width="small"),
+                    "location": st.column_config.TextColumn("Location", width="small"),
+                    "pay": st.column_config.TextColumn("Pay", width="small"),
+                    "date": st.column_config.TextColumn("Date", width="small"),
+                    "url": st.column_config.LinkColumn("Link", display_text="Open", width="small"),
+                },
+            )
+            st.download_button(
+                "Download CSV",
+                data=_evidence_csv(evidence),
+                file_name=f"{slug}-jobs.csv",
+                mime="text/csv",
+                disabled=st.session_state["running"],
+            )
+        else:
+            st.write("Not enough data")
 
     with st.expander("Run notes", expanded=False):
         for note in brief["run_notes"]:
             st.write(f"- {note}")
 
-    slug = re.sub(r"[^a-z0-9]+", "-", st.session_state["request_input"].lower()).strip("-")[:40] or "brief"
-    md_text = render_markdown(brief)
-    json_text = json.dumps(brief, indent=2)
-
     dl1, dl2, dl3 = st.columns(3)
     dl1.download_button(
         "Download Markdown",
-        data=md_text,
+        data=render_markdown(brief),
         file_name=f"{slug}.md",
         mime="text/markdown",
         disabled=st.session_state["running"],
     )
     dl2.download_button(
         "Download JSON",
-        data=json_text,
+        data=json.dumps(brief, indent=2),
         file_name=f"{slug}.json",
         mime="application/json",
         disabled=st.session_state["running"],
@@ -417,4 +474,3 @@ def main():
 
 if __name__ == "__main__":
     main()
-
