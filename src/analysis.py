@@ -75,6 +75,23 @@ def write_brief(state):
     insights += [Insight(finding=f"{s} appears in {c} of {n} postings",
                          confidence=confidence(c), postings=c) for s, c in skills[:5]]
 
+    mode = state.get("work_mode", "").lower()
+    if mode:
+        words = ["on-site", "onsite", "work from office"] if mode == "on-site" else [mode]
+        m = sum(any(w in (j["title"] + " " + j["description"]).lower() for w in words) for j in jobs)
+        insights.append(Insight(finding=f"{m} of {n} postings mention {mode} work",
+                                confidence=confidence(m) if m >= 0.2 * n else "Low", postings=m))
+    for s in state.get("must_have", []):
+        key = ALIASES.get(s.lower(), s.lower())
+        c = sum(key in job for job in state.get("batch_skills", []))
+        insights.append(Insight(finding=f"Requested skill {s} appears in {c} of {n} postings",
+                                confidence=confidence(c), postings=c))
+    wanted = state.get("currency", "").upper()
+    if wanted and wanted != cur:
+        notes.append(f"{wanted} was requested, but figures are in {cur}; no conversion is done")
+    notes.append(f"Seniority: {state.get('seniority') or 'not given'}, "
+                 f"work mode: {mode or 'not given'}")
+
     if n:
         place = state["locations"]
         if state.get("attempts", 0) > 1:
@@ -84,7 +101,8 @@ def write_brief(state):
                 "The reader is an employer hiring for this role. Judge the hiring outlook "
                 "by how hard it will be to hire, not by opportunities for job seekers. "
                 "There is no data on candidate supply, so make no claims about applicants. "
-                f"Write a market summary (2-3 sentences) for {state['role']} in {place}. "
+                f"Write a market summary (2-3 sentences) for {state['role']} in {place}."
+                f" The requested seniority is {state.get('seniority') or 'not given'}; if given, include it in suggested_title. "
                 "Use only these findings, invent no numbers:\n"
                 + "\n".join(i.finding for i in insights))
         except Exception:

@@ -7,6 +7,10 @@ class Intake(BaseModel):
     country: str = Field(description="Adzuna country code: in, us, gb etc.")
     is_clear: bool
     questions: list[str] = Field(default_factory=list, description="1-3 questions if unclear")
+    seniority: str = Field(default="", description="e.g. junior, senior; empty if not given")
+    work_mode: str = Field(default="", description="remote, hybrid, on-site or empty")
+    currency: str = Field(default="", description="Requested currency code, or empty")
+    must_have: list[str] = Field(default_factory=list, description="Skills named in the request")
 
 class Relevant(BaseModel):
     keep: list[int]

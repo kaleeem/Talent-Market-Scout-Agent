@@ -32,11 +32,15 @@ def ask_user(state):
     return {"answers": interrupt({"questions": state["questions"]})}
 
 def fetch(state):
+    title = state["role"]
+    level = state.get("seniority", "")
+    if level and level.lower() not in title.lower():
+        title = f"{level} {title}"
     searches = list(state.get("searches", []))
     errors = list(state.get("errors", []))
     jobs = {(j["title"].lower(), j["company"].lower(), j["location"].lower()): j
             for j in state.get("jobs", [])}
-    prompt = (f"Find {state['role']} jobs. Country: {state['country']}. "
+    prompt = (f"Find {title} jobs. Country: {state['country']}. "
               f"Locations: {state['locations']}. Call search_jobs once per location.")
     if searches:
         prompt += (f" Earlier searches found too few: {searches}. "
@@ -44,7 +48,7 @@ def fetch(state):
     msg = llm.bind_tools([search_jobs], tool_choice="any").invoke(prompt)
     calls = [c["args"] for c in msg.tool_calls]
     if not searches:
-        calls += [{"what": state["role"], "where": loc} for loc in state["locations"]
+        calls += [{"what": title, "where": loc} for loc in state["locations"]
                   if not any(loc.lower() in c.get("where", "").lower() for c in calls)]
     if state.get("attempts", 0) == 2:
         calls = [{"what": state["role"], "where": ""}]
@@ -72,7 +76,8 @@ def filter_jobs(state):
         chunk = jobs[start:start + 50]
         titles = "\n".join(f"{i}. {j['title']}" for i, j in enumerate(chunk))
         r = structured(Relevant).invoke(
-            f"Role: '{state['role']}'. Return the numbers of ALL titles that are relevant to this role, and leave out unrelated ones:\n{titles}")
+            f"Role: '{state['role']}'. Return the numbers of ALL titles that are relevant to this role, and leave out unrelated ones."
+            f" Requested seniority: {state.get('seniority') or 'any'}. If a seniority is given, leave out titles clearly meant for a different level.\n{titles}")
         kept = [chunk[i] for i in set(r.keep) if 0 <= i < len(chunk)]
         print(f"Filter chunk: kept {len(kept)} of {len(chunk)}")
         keep += kept

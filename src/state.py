@@ -6,6 +6,10 @@ class ScoutState(TypedDict, total=False):
     role: str
     locations: list[str]
     country: str
+    seniority: str
+    work_mode: str
+    currency: str
+    must_have: list[str]
     is_clear: bool
     questions: list[str]
     answers: str
