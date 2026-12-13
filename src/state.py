@@ -1,12 +1,19 @@
-from typing import TypedDict
+import operator
+from typing import Annotated, TypedDict
 
 class ScoutState(TypedDict, total=False):
-    request: str          # what the user typed
+    request: str
     role: str
-    location: str
-    country: str          # Adzuna code: in, us, gb
+    locations: list[str]
+    country: str
     is_clear: bool
     questions: list[str]
     answers: str
-    jobs: list[dict]
-    error: str
+    jobs: list[dict]        # everything fetched
+    relevant: list[dict]    # only matching titles
+    attempts: int
+    searches: list[dict]    # search arguments used
+    errors: list[str]
+    batch_skills: Annotated[list, operator.add]  # parallel results get appended
+    failed_batches: Annotated[list, operator.add]
+    brief: dict

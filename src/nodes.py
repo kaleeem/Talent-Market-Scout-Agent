@@ -1,37 +1,79 @@
 import requests
 from langgraph.types import interrupt
 from src.llm import llm
-from src.schemas import Intake
+from src.schemas import Intake, Relevant
 from src.tools import search_jobs
 
+def structured(schema):
+    return llm.with_structured_output(schema).with_retry(stop_after_attempt=3)
+
 def intake(state):
-    prompt = (
-        "Read this hiring request. Mark it unclear if the role or location is ambiguous.\n"
-        f"Request: {state['request']}\n"
-        f"Questions asked: {state.get('questions', [])}\n"
-        f"User's answers: {state.get('answers', 'none')}"
-    )
-    result = llm.with_structured_output(Intake).invoke(prompt)
-    data = result.model_dump(exclude={"questions"})
+    r = structured(Intake).invoke(
+        "Read this hiring request. It is unclear if the role or location is ambiguous. "
+        "Never invent a role. 'Hiring someone' or 'anything' is not a role. "
+        "A generic title such as Engineer or Developer without a field is unclear. "
+        "The country code must match the location.\n"
+        f"Request: {state['request']}\nAnswers: {state.get('answers', 'none')}")
+    data = r.model_dump(exclude={"questions"})
+    data["country"] = r.country.lower() or "in"
+    if not r.role or not r.locations:
+        data["is_clear"] = False
     if not state.get("answers"):
-        data["questions"] = result.questions[:3]
+        data["questions"] = r.questions[:3] or ["Which role and location do you mean?"]
+    else:
+        data["role"] = r.role
+        data["locations"] = r.locations or [""]
+    generic = {"engineer", "developer", "manager", "analyst", "consultant"}
+    if not state.get("answers") and r.role.lower().strip() in generic:
+        data["is_clear"] = False
     return data
 
 def ask_user(state):
-    answers = interrupt({"questions": state["questions"]})
-    return {"answers": answers}
+    return {"answers": interrupt({"questions": state["questions"]})}
 
 def fetch(state):
-    model = llm.bind_tools([search_jobs], tool_choice="any")
-    msg = model.invoke(
-        f"Search for {state['role']} jobs in {state['location']}, country {state['country']}."
-    )
-    jobs = {}
-    try:
-        for call in msg.tool_calls:
-            for j in search_jobs.invoke(call["args"]):
-                key = (j["title"].lower(), j["company"].lower(), j["location"].lower())
-                jobs[key] = j          # removes duplicates
-    except requests.RequestException as e:
-        return {"jobs": [], "error": f"Jobs API failed: {type(e).__name__}"}
-    return {"jobs": list(jobs.values())}
+    searches = list(state.get("searches", []))
+    errors = list(state.get("errors", []))
+    jobs = {(j["title"].lower(), j["company"].lower(), j["location"].lower()): j
+            for j in state.get("jobs", [])}
+    prompt = (f"Find {state['role']} jobs. Country: {state['country']}. "
+              f"Locations: {state['locations']}. Call search_jobs once per location.")
+    if searches:
+        prompt += (f" Earlier searches found too few: {searches}. "
+                   "Broaden with a more general title or a wider area.")
+    msg = llm.bind_tools([search_jobs], tool_choice="any").invoke(prompt)
+    calls = [c["args"] for c in msg.tool_calls]
+    if not searches:
+        calls += [{"what": state["role"], "where": loc} for loc in state["locations"]
+                  if not any(loc.lower() in c.get("where", "").lower() for c in calls)]
+    if state.get("attempts", 0) == 2:
+        calls = [{"what": state["role"], "where": ""}]
+    for call in calls[:5]:
+        args = {**call, "country": state["country"]}
+        if state.get("attempts", 0) == 2:
+            args["where"] = ""   # last retry: whole country
+        searches.append({"what": args["what"], "where": args.get("where", ""), "country": args["country"]})
+        for page in range(1, 6):
+            try:
+                found = search_jobs.invoke({**args, "where": args.get("where", ""), "page": page})
+            except requests.RequestException as e:
+                errors.append(f"Jobs API failed: {type(e).__name__}")  # never log the URL, it has keys
+                break
+            for j in found:
+                jobs[(j["title"].lower(), j["company"].lower(), j["location"].lower())] = j
+            if len(found) < 50:
+                break
+    return {"jobs": list(jobs.values()), "searches": searches, "errors": errors,
+            "attempts": state.get("attempts", 0) + 1}
+
+def filter_jobs(state):
+    jobs, keep = state["jobs"], []
+    for start in range(0, len(jobs), 50):
+        chunk = jobs[start:start + 50]
+        titles = "\n".join(f"{i}. {j['title']}" for i, j in enumerate(chunk))
+        r = structured(Relevant).invoke(
+            f"Role: '{state['role']}'. Return the numbers of ALL titles that are relevant to this role, and leave out unrelated ones:\n{titles}")
+        kept = [chunk[i] for i in set(r.keep) if 0 <= i < len(chunk)]
+        print(f"Filter chunk: kept {len(kept)} of {len(chunk)}")
+        keep += kept
+    return {"relevant": keep}
