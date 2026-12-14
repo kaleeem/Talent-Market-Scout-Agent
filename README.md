@@ -20,83 +20,44 @@ Live demo: https://talent-market-scout-agent-m7ela6xnnghiyqcpv5kckw.streamlit.ap
 
 ```mermaid
 flowchart TB
-    subgraph User["User Interaction"]
-        user_req["User Hiring Request\nNatural-language input via CLI or Streamlit"]
-        user_reply["Human Clarification\nResumes paused run with Command(resume=answer)"]
-    end
+    start(["Hiring Request"])
+    intake["1. Intake\nGemini extracts role, location,\nseniority and requirements"]
+    clear["Request clear?"]
+    clarify["Human Clarification\nLangGraph interrupt()"]
+    fetch["2. Job Retrieval\nAdzuna API via LangChain Tool"]
+    filter["3. Filter & Validate\nDeduplicate and filter job titles"]
+    enough["Enough relevant jobs?\n30 or more"]
+    parallel["4. Parallel Analysis\nLangGraph Send API\nBatches of 50"]
+    analyse["5. Market Analysis\nGemini extracts skills and insights\nPython calculates metrics"]
+    brief["6. Generate Market Brief\nPydantic structured output"]
+    output(["JSON + Markdown Brief\nDemand · Salary · Skills · Employers"])
 
-    subgraph Graph["LangGraph StateGraph + MemorySaver (in-memory checkpointer)"]
-        state_box["Shared ScoutState (TypedDict)\nRequest: request, role, locations, country, seniority, work_mode, currency, must_have\nClarification: is_clear, questions, answers\nRetrieval: jobs, relevant, searches, attempts, errors\nAggregation (operator.add): batch_skills, failed_batches | Output: brief"]
+    start --> intake
+    intake --> clear
+    clear -->|"No"| clarify
+    clarify --> intake
+    clear -->|"Yes"| fetch
+    intake -->|"No role provided"| brief
+    fetch --> filter
+    filter --> enough
+    enough -->|"No, retries remaining"| fetch
+    enough -->|"Yes"| parallel
+    enough -->|"No relevant jobs / retries exhausted"| brief
+    parallel --> analyse
+    analyse --> brief
+    brief --> output
 
-        intake["intake (LLM + Pydantic Intake)\nExtract role, locations, country, seniority, work_mode, currency, must_have"]
-        route_intake{"route_intake\nClear or answered? Role present?"}
-        ask_user["ask_user (LangGraph interrupt)\nPause execution and emit 1-3 questions"]
-        fetch["fetch (LLM bind_tools + Python)\nCall search_jobs, paginate up to 250/search, dedupe on title/company/location"]
-        filter_jobs["filter_jobs (LLM + Pydantic Relevant)\nScore relevance & seniority in 50-title chunks"]
-        route_enough{"route_enough\nrelevant >= 30 or attempts == 3?"}
-        send_fanout["LangGraph Send API\nFan out batches of 50 (max_concurrency=2)"]
+    classDef entry fill:#0f172a,stroke:#2563eb,stroke-width:1.5px,color:#f8fafc
+    classDef step fill:#0f172a,stroke:#0284c7,stroke-width:1.5px,color:#f8fafc
+    classDef decision fill:#0f172a,stroke:#a855f7,stroke-width:1.5px,stroke-dasharray:4 4,color:#f8fafc
+    classDef human fill:#0f172a,stroke:#d97706,stroke-width:1.5px,color:#f8fafc
+    classDef done fill:#0f172a,stroke:#16a34a,stroke-width:1.5px,color:#f8fafc
 
-        subgraph Workers["Parallel Batch Workers"]
-            b1["analyse_batch #1\nLLM + BatchSkills"]
-            b2["analyse_batch #2\nLLM + BatchSkills"]
-            bn["analyse_batch #N\nLLM + BatchSkills"]
-        end
-
-        write_brief["write_brief (Python + Pydantic Narrative/MarketBrief)\nCompute quartiles, confidence, top skills/employers, fallbacks & summary"]
-    end
-
-    subgraph External["External Services"]
-        gemini["Google Gemini API\ngemini-3.5-flash-lite + InMemoryRateLimiter (0.2 req/s)"]
-        adzuna["Adzuna Jobs API\nsearch_jobs @tool (max_days_old=60, 429/5xx retries)"]
-    end
-
-    subgraph Output["Output"]
-        brief["MarketBrief Output\nStreamlit Dashboard, Markdown, JSON & Job Evidence CSV"]
-    end
-
-    user_req --> intake
-    intake --> route_intake
-    route_intake -->|"unclear and no answers"| ask_user
-    ask_user -->|"interrupt()"| user_reply
-    user_reply -->|"Command(resume=...)"| intake
-    route_intake -->|"no role"| write_brief
-    route_intake -->|"clear or answered"| fetch
-
-    fetch <-->|"search_jobs @tool (up to 5 pages x 50)"| adzuna
-    fetch --> filter_jobs
-    filter_jobs --> route_enough
-
-    route_enough -->|"relevant < 30 and attempts < 3 (max 2 retries)"| fetch
-    route_enough -->|"relevant == 0"| write_brief
-    route_enough -->|"relevant > 0: batches of 50"| send_fanout
-
-    send_fanout --> b1
-    send_fanout --> b2
-    send_fanout --> bn
-
-    b1 -->|"operator.add"| write_brief
-    b2 -->|"operator.add"| write_brief
-    bn -->|"operator.add"| write_brief
-
-    intake -.->|"structured(Intake)"| gemini
-    fetch -.->|"bind_tools"| gemini
-    filter_jobs -.->|"structured(Relevant)"| gemini
-    b2 -.->|"structured(BatchSkills)"| gemini
-    write_brief -.->|"structured(Narrative)"| gemini
-
-    write_brief --> brief
-
-    classDef human fill:#fef3c7,stroke:#d97706,color:#1e293b
-    classDef llm fill:#dbeafe,stroke:#2563eb,color:#1e293b
-    classDef py fill:#dcfce7,stroke:#16a34a,color:#1e293b
-    classDef ext fill:#f1f5f9,stroke:#475569,color:#0f172a
-    classDef out fill:#ede9fe,stroke:#6d28d9,color:#1e293b
-
-    class user_req,user_reply,ask_user human
-    class intake,filter_jobs,b1,b2,bn llm
-    class route_intake,fetch,route_enough,send_fanout,write_brief py
-    class gemini,adzuna ext
-    class brief,state_box out
+    class start entry
+    class intake,fetch,filter,parallel,analyse,brief step
+    class clear,enough decision
+    class clarify human
+    class output done
 ```
 
 ## Architecture & Execution Flow
