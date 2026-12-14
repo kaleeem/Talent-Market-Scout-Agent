@@ -6,13 +6,17 @@ import re
 import traceback
 import uuid
 
+import altair as alt
 from dotenv import load_dotenv
 import pandas as pd
 import streamlit as st
 
+from src.offer import _parse_pay_midpoint, evaluate_offer
+from src.render import render_markdown
+
 load_dotenv()
 
-st.set_page_config(page_title="Talent Market Scout", layout="centered")
+st.set_page_config(page_title="Talent Market Scout", layout="wide")
 
 REQUIRED_KEYS = ["ADZUNA_APP_ID", "ADZUNA_APP_KEY", "GOOGLE_API_KEY"]
 EXAMPLES = [
@@ -101,6 +105,7 @@ def init_state():
     defaults = {
         "search_id": uuid.uuid4().hex,
         "request_input": "",
+        "searched": "",
         "questions": [],
         "brief": None,
         "run_meta": {},
@@ -109,6 +114,7 @@ def init_state():
         "running": False,
         "pending_action": None,
         "submitted_offer": None,
+        "current_step": "Ready",
     }
     for key, val in defaults.items():
         if key not in st.session_state:
@@ -126,6 +132,7 @@ def reset_search():
     st.session_state["pending_action"] = None
     st.session_state["submitted_offer"] = None
     st.session_state["offer_amount"] = None
+    st.session_state["current_step"] = "Ready"
 
 
 def set_example(text: str):
@@ -135,6 +142,7 @@ def set_example(text: str):
 def clear_for_new_search():
     reset_search()
     st.session_state["request_input"] = ""
+    st.session_state["searched"] = ""
 
 
 def run_agent(action: str, payload):
@@ -155,6 +163,7 @@ def run_agent(action: str, payload):
     st.session_state["error_message"] = ""
     st.session_state["can_retry"] = False
     st.session_state["questions"] = []
+    st.session_state["current_step"] = "Reading your request"
 
     seen_steps: set[str] = set()
     broadened_shown = False
@@ -167,6 +176,7 @@ def run_agent(action: str, payload):
                     interrupts = event["__interrupt__"]
                     if interrupts:
                         st.session_state["questions"] = interrupts[0].value.get("questions", [])
+                    st.session_state["current_step"] = "Waiting for your answer"
                     status.update(label="Waiting for your answer", state="complete")
                     return
 
@@ -175,12 +185,15 @@ def run_agent(action: str, payload):
                         attempts = update.get("attempts", 1)
                         if attempts > 1 and not broadened_shown:
                             st.write("Broadening search to find more postings")
+                            st.session_state["current_step"] = "Broadening search"
                             broadened_shown = True
                         elif step_name not in seen_steps:
                             st.write(STEP_LABELS[step_name])
+                            st.session_state["current_step"] = STEP_LABELS[step_name]
                             seen_steps.add(step_name)
                     elif step_name in STEP_LABELS and step_name not in seen_steps:
                         st.write(STEP_LABELS[step_name])
+                        st.session_state["current_step"] = STEP_LABELS[step_name]
                         seen_steps.add(step_name)
 
             snapshot = graph.get_state(config)
@@ -189,55 +202,99 @@ def run_agent(action: str, payload):
                 for t in snapshot.tasks:
                     if t.interrupts:
                         st.session_state["questions"] = t.interrupts[0].value.get("questions", [])
+                st.session_state["current_step"] = "Waiting for your answer"
                 status.update(label="Waiting for your answer", state="complete")
                 return
 
             st.session_state["brief"] = values.get("brief")
             st.session_state["run_meta"] = {
                 "role": values.get("role", ""),
+                "locations": values.get("locations", []),
                 "fetched": len(values.get("jobs", [])),
                 "relevant": len(values.get("relevant", [])),
                 "errors": values.get("errors", []),
             }
+            st.session_state["current_step"] = "Brief ready"
             status.update(label="Brief ready", state="complete")
         except Exception as exc:
             traceback.print_exc()
             msg, can_retry = classify_error(exc)
             st.session_state["error_message"] = msg
             st.session_state["can_retry"] = can_retry
+            st.session_state["current_step"] = "Stopped due to an error"
             status.update(label="Stopped due to an error", state="error")
 
 
-def _currency_prefix(salary_band: str) -> str:
-    match = re.match(r"^([A-Z]{3})\b", salary_band or "")
-    return match.group(1) if match else ""
+def _evidence_csv(rows):
+    out = io.StringIO()
+    if rows:
+        w = csv.DictWriter(out, fieldnames=list(rows[0]))
+        w.writeheader()
+        w.writerows(rows)
+    return out.getvalue()
 
 
-def style_confidence(val: str) -> str:
-    if val == "High":
-        return "color: #15803d; font-weight: 600;"
-    if val == "Medium":
-        return "color: #b45309; font-weight: 600;"
-    if val == "Low":
-        return "color: #6b7280; font-weight: 600;"
-    return ""
+def money(v, cur):
+    if v is None:
+        return "No data"
+    if cur == "INR":
+        return f"₹{v / 100000:.1f}L"
+    symbol = {"USD": "$", "GBP": "£"}.get(cur, cur + " ")
+    return f"{symbol}{v / 1000:.0f}K"
 
 
-def _evidence_csv(rows: list[dict]) -> str:
-    buf = io.StringIO()
-    writer = csv.DictWriter(buf, fieldnames=["title", "company", "location", "pay", "date", "url"])
-    writer.writeheader()
-    writer.writerows(rows)
-    return buf.getvalue()
+def bars(rows, label, value, title):
+    if not rows:
+        st.caption("Not enough data")
+        return
+    chart = alt.Chart(pd.DataFrame(rows)).mark_bar(cornerRadiusEnd=3).encode(
+        x=alt.X(f"{value}:Q", title=title),
+        y=alt.Y(f"{label}:N", sort="-x", title=None, axis=alt.Axis(labelLimit=220)),
+        tooltip=[label, value])
+    st.altair_chart(chart, width="stretch")
 
 
-def render_brief(brief: dict, meta: dict):
-    from src.offer import evaluate_offer
-    from src.render import render_markdown
+LINKS = {"url": st.column_config.LinkColumn("link", display_text="Open")}
 
+
+def salary_tab(b, cur):
+    jobs = b.get("job_evidence", [])
+    pays = [p for j in jobs if (p := _parse_pay_midpoint(j.get("pay", ""))) is not None]
+    if len(pays) < 5:
+        st.info("Fewer than 5 disclosed salaries, so there is no chart or offer check.")
+        return
+    with st.form("offer_form", border=False):
+        offer = st.number_input(f"Your annual offer ({cur})", min_value=0, value=None,
+                                step=10000, key="offer_amount")
+        st.form_submit_button("Check offer")
+    hist = alt.Chart(pd.DataFrame({"pay": pays})).mark_bar(opacity=0.8).encode(
+        x=alt.X("pay:Q", bin=alt.Bin(maxbins=20), title=f"Advertised annual pay ({cur})"),
+        y=alt.Y("count()", title="Postings"))
+    lines = [{"pay": b.get("salary_median"), "line": "Median"}]
+    if offer:
+        lines.append({"pay": offer, "line": "Your offer"})
+    rules = alt.Chart(pd.DataFrame(lines)).mark_rule(strokeWidth=3).encode(
+        x="pay:Q", color=alt.Color("line:N", title=None,
+            scale=alt.Scale(domain=["Median", "Your offer"], range=["#0F172A", "#DC2626"])))
+    st.altair_chart(hist + rules, width="stretch")
+    r = evaluate_offer(offer, jobs) if offer else None
+    if r:
+        diff = r["diff_from_median"]
+        where = "at the median" if diff == 0 else (
+            f"{money(abs(diff), cur)} {'above' if diff > 0 else 'below'} the median")
+        st.markdown(f"**Your offer:** {cur} {offer:,.0f}")
+        st.markdown(f"Higher than {r['below_pct']:g}% of {r['count']} salaries, {where}. {r['position']}")
+        st.dataframe(pd.DataFrame(r["closest"]), hide_index=True, width="stretch",
+                     column_config=LINKS)
+    else:
+        st.markdown("Enter an annual salary to compare it")
+    st.caption("This compares advertised pay, not the likelihood of hiring.")
+
+
+def render_brief(b, meta):
     role = meta.get("role", "")
-    fetched = brief.get("fetched_count", meta.get("fetched", 0))
-    relevant = brief.get("relevant_count", meta.get("relevant", 0))
+    fetched = b.get("fetched_count", meta.get("fetched", 0))
+    relevant = b.get("relevant_count", meta.get("relevant", 0))
     api_errors = meta.get("errors", [])
 
     if not role:
@@ -256,187 +313,112 @@ def render_brief(brief: dict, meta: dict):
     if relevant == 0:
         st.info("No matching postings were found for this request. Try a broader job title or wider location.")
 
-    if any(note.startswith("Broadened results") for note in brief.get("run_notes", [])):
+    if any(note.startswith("Broadened results") for note in b.get("run_notes", [])):
         st.warning("Too few results for your location, so the search was widened.")
 
-    st.subheader("Summary")
-    st.write(brief["summary"])
+    band = b.get("salary_band", "")
+    m = re.match(r"^([A-Z]{3})\b", band)
+    cur = m.group(1) if m else "INR"
+    jobs = b.get("job_evidence", [])
 
-    st.subheader("Hiring outlook")
-    st.markdown(f"**{brief['hiring_outlook']}** — {brief['outlook_reason']}")
+    st.subheader(st.session_state.get("searched") or b["suggested_title"])
+    md, js, new, _ = st.columns([1, 1, 1, 3])
+    md.download_button("Export MD", render_markdown(b), "brief.md", width="stretch")
+    js.download_button("Export JSON", json.dumps(b, indent=2), "brief.json", width="stretch")
+    new.button("New search", on_click=clear_for_new_search, width="stretch")
 
-    st.metric("Postings analysed", relevant)
-    st.write(f"**Salary band:** {brief['salary_band']}")
-    st.write(f"**Suggested title:** {brief['suggested_title']}")
-    formatted_skills = [format_skill(s) for s in brief.get("top_skills", [])]
-    st.write("**Top skills:** " + (", ".join(formatted_skills) if formatted_skills else "None extracted"))
+    box = {"Favourable": st.success, "Competitive": st.warning}.get(b["hiring_outlook"], st.error)
+    box(f"**{b['hiring_outlook']}.** {b['outlook_reason']}")
 
-    st.subheader("Insights")
-    rows = [
-        {
-            "Finding": item["finding"],
-            "Confidence": item["confidence"],
-            "Postings": item["postings"],
-        }
-        for item in brief["insights"]
-    ]
-    st.dataframe(
-        pd.DataFrame(rows).style.map(style_confidence, subset=["Confidence"]),
-        width="stretch",
-        hide_index=True,
-    )
+    cards = [("Relevant postings", b.get("relevant_count", 0)),
+             ("Employers", b.get("employer_count", 0)),
+             ("Median pay", money(b.get("salary_median"), cur)),
+             ("Pay disclosed", f"{b.get('pay_disclosed_pct', 0):.0f}%")]
+    for col, (label, value) in zip(st.columns(4), cards):
+        col.metric(label, value, border=True)
 
-    slug = re.sub(r"[^a-z0-9]+", "-", st.session_state["request_input"].lower()).strip("-")[:40] or "brief"
-    evidence = brief.get("job_evidence", [])
-
-    with st.expander("Check your offer", expanded=False):
-        cur = _currency_prefix(brief.get("salary_band", "")) or "local currency"
-        with st.form("offer_form", enter_to_submit=True):
-            offer_val = st.number_input(
-                f"Annual salary offer ({cur})",
-                min_value=0,
-                value=None,
-                placeholder="e.g. 150000",
-                step=10_000,
-                key="offer_amount",
-                disabled=st.session_state["running"],
-            )
-            st.caption("Press Enter or click Check offer")
-            submitted = st.form_submit_button("Check offer", disabled=st.session_state["running"])
-            if submitted and offer_val is not None:
-                st.session_state["submitted_offer"] = float(offer_val)
-
-        active_offer = st.session_state.get("submitted_offer")
-        if active_offer is None:
-            st.write("Enter an annual salary to compare it")
+    over, pay, evid, notes = st.tabs(["Overview", "Salary", "Jobs", "Run notes"])
+    with over:
+        left, right = st.columns(2)
+        with left.container(border=True):
+            st.markdown("**Summary**")
+            st.write(b["summary"])
+            st.caption(f"Suggested title: {b['suggested_title']}. Salary band: {band}")
+        with left.container(border=True):
+            st.markdown("**Top skills (% of postings)**")
+            total = b.get("relevant_count") or 1
+            bars([{"Skill": format_skill(d["name"]),
+                   "Percent": round(100 * d["count"] / total, 1)}
+                  for d in b.get("top_skills_data", [])],
+                 "Skill", "Percent", "% of postings")
+        with right.container(border=True):
+            st.markdown("**Insights**")
+            dot = {"High": "🟢", "Medium": "🟡", "Low": "🔴"}
+            st.table(pd.DataFrame([
+                {"Finding": i["finding"],
+                 "Confidence": f"{dot[i['confidence']]} {i['confidence']}",
+                 "Postings": i["postings"]} for i in b["insights"]
+            ]).set_index("Finding"))
+        with right.container(border=True):
+            st.markdown("**Top employers**")
+            bars([{"Employer": d["name"], "Postings": d["count"]}
+                  for d in b.get("top_employers", [])],
+                 "Employer", "Postings", "Postings")
+    with pay:
+        salary_tab(b, cur)
+    with evid:
+        if jobs:
+            st.dataframe(pd.DataFrame(jobs), hide_index=True, width="stretch",
+                         column_config=LINKS)
+            st.download_button("Download CSV", _evidence_csv(jobs), "jobs.csv")
         else:
-            st.write(f"**Your offer:** {cur} {active_offer:,.0f}")
-            result = evaluate_offer(active_offer, evidence)
-            if result is None:
-                st.write("Not enough data (fewer than 5 disclosed non-predicted salaries).")
-            else:
-                diff = result["diff_from_median"]
-                if round(diff) == 0:
-                    diff_text = "At the median"
-                elif diff > 0:
-                    diff_text = f"{cur} {diff:,.0f} above"
-                else:
-                    diff_text = f"{cur} {abs(diff):,.0f} below"
-                m1, m2 = st.columns(2)
-                m1.metric("Postings paying less", f"{result['below_pct']:.0f}%")
-                m2.metric("Difference from median", diff_text)
-                st.write(result["position"])
-                st.caption("This compares advertised pay, not likelihood of hiring.")
-                st.dataframe(
-                    pd.DataFrame(result["closest"]),
-                    width="stretch",
-                    hide_index=True,
-                    column_config={
-                        "title": st.column_config.TextColumn("Title", width="medium"),
-                        "company": st.column_config.TextColumn("Company", width="small"),
-                        "location": st.column_config.TextColumn("Location", width="small"),
-                        "pay": st.column_config.TextColumn("Pay", width="small"),
-                        "url": st.column_config.LinkColumn("Link", display_text="Open", width="small"),
-                    },
-                )
-
-    with st.expander("Job evidence", expanded=False):
-        if evidence:
-            st.dataframe(
-                pd.DataFrame(evidence),
-                width="stretch",
-                hide_index=True,
-                column_config={
-                    "title": st.column_config.TextColumn("Title", width="medium"),
-                    "company": st.column_config.TextColumn("Company", width="small"),
-                    "location": st.column_config.TextColumn("Location", width="small"),
-                    "pay": st.column_config.TextColumn("Pay", width="small"),
-                    "date": st.column_config.TextColumn("Date", width="small"),
-                    "url": st.column_config.LinkColumn("Link", display_text="Open", width="small"),
-                },
-            )
-            st.download_button(
-                "Download CSV",
-                data=_evidence_csv(evidence),
-                file_name=f"{slug}-jobs.csv",
-                mime="text/csv",
-                disabled=st.session_state["running"],
-            )
-        else:
-            st.write("Not enough data")
-
-    with st.expander("Run notes", expanded=False):
-        for note in brief["run_notes"]:
-            st.write(f"- {note}")
-
-    dl1, dl2, dl3 = st.columns(3)
-    dl1.download_button(
-        "Download Markdown",
-        data=render_markdown(brief),
-        file_name=f"{slug}.md",
-        mime="text/markdown",
-        disabled=st.session_state["running"],
-    )
-    dl2.download_button(
-        "Download JSON",
-        data=json.dumps(brief, indent=2),
-        file_name=f"{slug}.json",
-        mime="application/json",
-        disabled=st.session_state["running"],
-    )
-    dl3.button(
-        "New search",
-        on_click=clear_for_new_search,
-        disabled=st.session_state["running"],
-    )
+            st.caption("No job evidence in this brief.")
+    with notes:
+        for n in b["run_notes"]:
+            st.markdown(f"- {n}")
 
 
 def main():
     init_state()
-
-    st.title("Talent Market Scout")
-    st.write("Create a hiring market brief from live job postings.")
-
     missing = missing_env_keys()
     if missing:
-        st.error(
-            "Missing required API keys in your environment (.env): "
-            + ", ".join(missing)
-            + ". Add them to .env and restart the app."
-        )
+        st.error("Missing keys: " + ", ".join(missing) + ". Add them to .env and restart.")
         return
 
-    st.text_input(
-        "Hiring request",
-        key="request_input",
-        placeholder="e.g. Data Analyst, Bangalore",
-        disabled=st.session_state["running"],
-    )
-
-    ex_cols = st.columns(3)
-    for idx, example in enumerate(EXAMPLES):
-        ex_cols[idx].button(
-            example,
-            key=f"example_{idx}",
-            on_click=set_example,
-            args=(example,),
-            width="stretch",
-            disabled=st.session_state["running"],
-        )
-
-    if st.button(
-        "Create brief",
-        type="primary",
-        disabled=st.session_state["running"],
-    ):
+    busy = st.session_state["running"]
+    with st.sidebar:
+        st.header("Talent Market Scout")
+        st.text_input("Hiring request", key="request_input",
+                      placeholder="Data Analyst, Bangalore", disabled=busy)
+        go = st.button("Generate brief", type="primary", width="stretch", disabled=busy)
+        st.caption("Examples")
+        for i, ex in enumerate(EXAMPLES):
+            st.button(ex, key=f"example_{i}", on_click=set_example, args=(ex,),
+                      width="stretch", disabled=busy)
+    if go:
         req = st.session_state["request_input"].strip()
         if not req:
-            st.warning("Please enter a job role and a location.")
+            st.warning("Enter a job role and a location.")
         else:
             reset_search()
+            st.session_state["searched"] = req
             st.session_state["pending_action"] = ("start", req)
             st.session_state["running"] = True
             st.rerun()
+
+    if busy:
+        st.subheader(f"Working on: {st.session_state.get('searched', '')}")
+
+    if not (busy or st.session_state["brief"] or st.session_state["questions"]
+            or st.session_state["error_message"]):
+        st.title("Know the market before you post the job")
+        st.write("Enter a role and a city in the sidebar.")
+        blocks = [("Demand", "Postings and employers"), ("Pay", "Advertised salary range"),
+                  ("Skills", "What employers ask for"), ("Outlook", "How hard to hire")]
+        for col, (heading, text) in zip(st.columns(4), blocks):
+            with col.container(border=True):
+                st.markdown(f"**{heading}**")
+                st.caption(text)
 
     if st.session_state["running"] and st.session_state["pending_action"]:
         action, payload = st.session_state["pending_action"]
@@ -447,24 +429,18 @@ def main():
 
     if st.session_state["error_message"]:
         st.error(st.session_state["error_message"])
-        if st.session_state["can_retry"]:
-            if st.button("Try again", disabled=st.session_state["running"]):
-                st.session_state["pending_action"] = ("retry", None)
-                st.session_state["running"] = True
-                st.rerun()
+        if st.session_state["can_retry"] and st.button("Try again"):
+            st.session_state["pending_action"] = ("retry", None)
+            st.session_state["running"] = True
+            st.rerun()
 
     if st.session_state["questions"]:
         st.subheader("A quick clarification")
         for q in st.session_state["questions"]:
             st.write(f"- {q}")
-        answer = st.text_input(
-            "Your answer",
-            key="clarify_answer",
-            disabled=st.session_state["running"],
-        )
-        if st.button("Continue", type="primary", disabled=st.session_state["running"]):
-            cleaned = answer.strip() or "no preference"
-            st.session_state["pending_action"] = ("resume", cleaned)
+        answer = st.text_input("Your answer", key="clarify_answer", disabled=busy)
+        if st.button("Continue", type="primary", disabled=busy):
+            st.session_state["pending_action"] = ("resume", answer.strip() or "no preference")
             st.session_state["running"] = True
             st.rerun()
 

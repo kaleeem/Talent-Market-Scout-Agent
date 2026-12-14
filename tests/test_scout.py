@@ -415,16 +415,18 @@ def test_dashboard_renders_without_errors_on_empty_and_populated(monkeypatch):
     st.cache_resource.clear()
     monkeypatch.setattr(graph_mod, "graph", _FakeGraph(brief))
     at = AppTest.from_file(app_path).run(timeout=20)
-    at.text_input[0].set_value("Data Analyst, Bangalore").run(timeout=20)
-    at.button[3].click().run(timeout=20)
+    at.sidebar.text_input[0].set_value("Data Analyst, Bangalore").run(timeout=20)
+    gen_btn = [b for b in at.sidebar.button if b.label == "Generate brief"][0]
+    gen_btn.click().run(timeout=20)
     assert not at.exception
     assert not at.error
-    assert len(at.metric) == 1
-    assert len(at.dataframe) == 2
-    assert len(at.expander) == 3
+    assert len(at.metric) == 4
+    assert len(at.table) == 1
+    assert len(at.dataframe) == 1
+    assert len(at.tabs) == 4
     assert any("Enter an annual salary to compare it" in m.value for m in at.markdown)
 
-    # Empty brief shows "Not enough data"
+    # Empty brief shows "Not enough data" / insufficient salary info
     empty_brief = analysis.write_brief(
         {
             "country": "in",
@@ -439,10 +441,12 @@ def test_dashboard_renders_without_errors_on_empty_and_populated(monkeypatch):
     st.cache_resource.clear()
     monkeypatch.setattr(graph_mod, "graph", _FakeGraph(empty_brief))
     at_empty = AppTest.from_file(app_path).run(timeout=20)
-    at_empty.text_input[0].set_value("Data Analyst, Bangalore").run(timeout=20)
-    at_empty.button[3].click().run(timeout=20)
+    at_empty.sidebar.text_input[0].set_value("Data Analyst, Bangalore").run(timeout=20)
+    gen_btn_empty = [b for b in at_empty.sidebar.button if b.label == "Generate brief"][0]
+    gen_btn_empty.click().run(timeout=20)
     assert not at_empty.exception
-    assert any(m.value == "Not enough data" for m in at_empty.markdown)
+    assert sum(c.value == "Not enough data" for c in at_empty.caption) >= 2
+    assert any("Fewer than 5 disclosed salaries" in i.value for i in at_empty.info)
 
 
 def test_evaluate_offer_positions_closest_and_insufficient_data():
@@ -532,8 +536,9 @@ def test_offer_panel_updates_without_rerunning_graph(monkeypatch):
     st.cache_resource.clear()
     monkeypatch.setattr(graph_mod, "graph", fg)
     at = AppTest.from_file(app_path).run(timeout=20)
-    at.text_input[0].set_value("Data Analyst, Bangalore").run(timeout=20)
-    at.button[3].click().run(timeout=20)
+    at.sidebar.text_input[0].set_value("Data Analyst, Bangalore").run(timeout=20)
+    gen_btn = [b for b in at.sidebar.button if b.label == "Generate brief"][0]
+    gen_btn.click().run(timeout=20)
     assert fg.stream_calls == 1
     assert any("Enter an annual salary to compare it" in m.value for m in at.markdown)
 
@@ -542,10 +547,10 @@ def test_offer_panel_updates_without_rerunning_graph(monkeypatch):
     check_btn.click().run(timeout=20)
     assert fg.stream_calls == 1
     assert any("**Your offer:** INR 1,350,000" in m.value for m in at.markdown)
-    assert any(m.value == "At the median" for m in at.metric)
+    assert any("at the median" in m.value for m in at.markdown)
     assert any("compares advertised pay" in c.value for c in at.caption)
 
-    # New search clears submitted offer
+    # New search clears offer and searched state
     new_btn = [b for b in at.button if b.label == "New search"][0]
     new_btn.click().run(timeout=20)
-    assert at.session_state["submitted_offer"] is None
+    assert at.session_state["offer_amount"] is None

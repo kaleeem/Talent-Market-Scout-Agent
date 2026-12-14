@@ -1,41 +1,59 @@
 # Talent Market Scout: write-up
 
+It turns a hiring request into a market brief an employer can check.
+**The model reads, Python counts.**
+
 ## Architecture
 
-I wanted each step to do one job, so I could see where things went wrong.
+```mermaid
+flowchart LR
+    A[intake] -->|unclear| B[ask_user]
+    B --> A
+    A -->|clear| C[fetch]
+    C --> D[filter_jobs]
+    D -->|too few, max 2 retries| C
+    D -->|batches of 50| E[analyse_batch]
+    E --> F[write_brief]
+    D -->|nothing found| F
+    A -->|no role| F
+```
 
-`intake → ask_user (if needed) → fetch → filter_jobs → analyse_batch → write_brief`
+| State | What it holds |
+|---|---|
+| Request | role, locations, country, seniority, work mode, currency, skills |
+| Conversation | questions, answers |
+| Search | jobs, relevant jobs, searches, attempts, errors |
+| Results | batch skills, failed batches, brief |
 
-The state is a typed dictionary that moves through the graph. It holds the request details, the user's answers, fetched and relevant jobs, searches tried, retry count, errors and the final brief.
-
-My main rule was that **the model reads and Python counts**. Gemini understands the request, picks search terms, filters titles, extracts skills and writes the summary. Counts, salary figures, confidence levels and retry limits are plain code, so numbers can be traced to postings.
-
-Routing happens in the graph. Unclear requests go to the user. Fewer than 30 relevant jobs triggers a broader search, up to two times. Skill extraction runs in parallel batches of 50.
+Gemini understands the request, filters titles, extracts skills and writes
+the summary. Counts, salary figures, confidence and retry limits are code.
 
 ## Human-in-the-loop
+When a request is unclear, `interrupt()` pauses the graph and the
+checkpointer saves it. `Command(resume=...)` continues the same thread.
+The pause has its own node because a node restarts on resume. I ask only
+once, so a vague answer can't cause a loop.
 
-If the role or location is unclear, `ask_user` calls `interrupt()`. The checkpointer saves the state, and `Command(resume=...)` continues the same thread with the answer.
+## What testing taught me
+Runs finished without errors and were still wrong:
+- A "senior" search counted every level.
+- A request for Austin also searched all of Texas.
+- A widened search read as if every job was in the requested city.
 
-The node does nothing except ask, because it runs again from the start on resume. I ask only once, so a vague answer can't trap the user in a loop. I also added a code check for generic titles like "Engineer", after the model sometimes treated them as clear.
+I fixed these in code where possible, instead of trusting a prompt.
 
-## Where it falls short
+## Where it still falls short
+- Short Adzuna descriptions mean skills are undercounted.
+- Confidence uses counts, not share, so a rare skill can show as High.
+- Widened searches mix locations in the salary figures.
+- It sees job demand, not candidate supply, so the outlook is a judgement.
+- Free-tier limits slow large searches.
+- A paused run is lost if the app restarts.
 
-- Adzuna only gives short descriptions, so skill counts are much lower than reality.
-- Confidence uses raw counts. A skill in 30 of 400 jobs shows as High, though that's under 8%.
-- A broadened search can bring in other cities, which affects the salary band.
-- Hybrid and remote are simple keyword matches.
-- The free Gemini tier is slow and has a daily limit.
-- If the summary call fails, the outlook still says Competitive, marked "Not assessed". It shouldn't pick one at all.
-- The outlook is a judgement from postings only. I have no data on how many candidates exist.
-
-Testing taught me the most. A run could finish without errors and still be wrong: a "senior" search once counted every level, and a request for Austin also searched all of Texas.
-
-## What I'd do next
-
-1. Add tests against recorded real API responses.
-2. Base confidence on both count and share of postings.
-3. Keep the requested city's figures separate from the wider search.
-4. Fetch from a second source with fuller descriptions.
-5. Save state in a database and remember preferences such as currency.
+## What's next
+1. Base confidence on count and share.
+2. Keep the requested city's pay separate from the wider search.
+3. Let the user approve the search plan.
+4. Add a second jobs source and saved preferences.
 
 Kaleem M
